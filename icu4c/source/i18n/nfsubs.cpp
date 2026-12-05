@@ -126,13 +126,29 @@ public:
         }
     }
 
-    virtual double composeRuleValue(double newRuleValue, double /*oldRuleValue*/) const override {
+    virtual double composeRuleValue(double newRuleValue, double oldRuleValue) const override {
+        if (owningRule->hasModulusSubstitution()) {
+            // When the modulus substitution comes first in the rule text (e.g. ">><<"),
+            // oldRuleValue already holds the remainder that was parsed, so keep it.
+            // When this substitution comes first, the remainder of oldRuleValue is
+            // replaced by ModulusSubstitution::composeRuleValue() afterwards.
+            return newRuleValue * divisor + uprv_fmod(oldRuleValue, static_cast<double>(divisor));
+        }
         return newRuleValue * divisor;
     }
 
-    virtual double calcUpperBound(double /*oldUpperBound*/) const override { return static_cast<double>(divisor); }
+    virtual double calcUpperBound(double oldUpperBound) const override {
+        return unboundedQuotient ? oldUpperBound : static_cast<double>(divisor);
+    }
+
+    virtual UBool isMultiplierSubstitution() const override { return true; }
+
+    virtual void setUnboundedQuotient() override { unboundedQuotient = true; }
 
     virtual char16_t tokenChar() const override { return static_cast<char16_t>(0x003c); } // '<'
+
+private:
+    UBool unboundedQuotient = false;
 
 public:
     static UClassID getStaticClassID();
@@ -212,12 +228,42 @@ public:
     virtual double calcUpperBound(double /*oldUpperBound*/) const override { return DBL_MAX; }
     virtual char16_t tokenChar() const override { return static_cast<char16_t>(0x003c); } // '<'
 
+    virtual UBool doParse(const UnicodeString& text,
+        ParsePosition& parsePosition,
+        double baseValue,
+        double upperBound,
+        UBool lenientParse,
+        uint32_t nonNumericalExecutedRuleMask,
+        int32_t recursionCount,
+        Formattable& result) const override;
+
 public:
     static UClassID getStaticClassID();
     virtual UClassID getDynamicClassID() const override;
 };
 
 IntegralPartSubstitution::~IntegralPartSubstitution() {}
+
+/**
+ * The integral part is formatted with floor() of the number, so the rules that
+ * format numbers with a fractional part can't have produced it.  Don't let them
+ * match it either.  Otherwise, when a fraction is spelled out digit by digit, text
+ * like "three" could be taken as 0.3 instead of 3.
+ */
+UBool
+IntegralPartSubstitution::doParse(const UnicodeString& text,
+                                  ParsePosition& parsePosition,
+                                  double baseValue,
+                                  double upperBound,
+                                  UBool lenientParse,
+                                  uint32_t nonNumericalExecutedRuleMask,
+                                  int32_t recursionCount,
+                                  Formattable& result) const
+{
+    return NFSubstitution::doParse(text, parsePosition, baseValue, upperBound, lenientParse,
+                                   nonNumericalExecutedRuleMask | NFRuleSet::getFractionRuleMask(),
+                                   recursionCount, result);
+}
 
 class FractionalPartSubstitution : public NFSubstitution {
     UBool byDigits;
@@ -800,6 +846,23 @@ NFSubstitution::isModulusSubstitution() const {
     return false;
 }
 
+    /**
+     * Returns true if this is a multiplier substitution.
+     * @return true if this object is an instance of MultiplierSubstitution
+     */
+UBool
+NFSubstitution::isMultiplierSubstitution() const {
+    return false;
+}
+
+    /**
+     * Only multiplier substitutions have a quotient whose upper bound can be lifted,
+     * so this does nothing for other substitution types.
+     */
+void
+NFSubstitution::setUnboundedQuotient() {
+}
+
 //===================================================================
 // SameValueSubstitution
 //===================================================================
@@ -1299,10 +1362,17 @@ NumeratorSubstitution::doParse(const UnicodeString& text,
     // but we have to turn lenient parsing off-- if we leave it on,
     // it SERIOUSLY messes up the algorithm
 
+    // The numerator is formatted as an integer, so the rules that format numbers
+    // with a fractional part can't have produced it.  Don't let them match it.
+    // Otherwise, when a fraction is spelled out digit by digit, the numerator in
+    // text like "five tenths" could be taken as 0.5 instead of 5.
+    nonNumericalExecutedRuleMask |= NFRuleSet::getFractionRuleMask();
+
     // if withZeros is true, we need to count the zeros
     // and use that to adjust the parse result
     UErrorCode status = U_ZERO_ERROR;
     int32_t zeroCount = 0;
+    int32_t zeroLength = 0;
     UnicodeString workText(text);
 
     if (withZeros && getRuleSet() != nullptr) {
@@ -1329,18 +1399,20 @@ NumeratorSubstitution::doParse(const UnicodeString& text,
 
         workText = text;
         workText.remove(0, parsePosition.getIndex());
+        zeroLength = parsePosition.getIndex();
         parsePosition.setIndex(0);
     }
 
     // we've parsed off the zeros, now let's parse the rest from our current position
     NFSubstitution::doParse(workText, parsePosition, withZeros ? 1 : baseValue, upperBound, false, nonNumericalExecutedRuleMask, recursionCount, result);
+    if (parsePosition.getIndex() != 0) {
+        // the text matched includes the zeros that were parsed off
+        parsePosition.setIndex(parsePosition.getIndex() + zeroLength);
+    }
 
     if (withZeros) {
-        // any base value will do in this case.  is there a way to
-        // force this to not bother trying all the base values?
-
         // compute the 'effective' base and prescale the value down
-        int64_t n = result.getLong(status); // force conversion!
+        int64_t n = result.getInt64(status); // force conversion!
         int64_t d = 1;
         while (d <= n) {
             if (d > INT64_MAX / 10) {
@@ -1357,6 +1429,16 @@ NumeratorSubstitution::doParse(const UnicodeString& text,
             --zeroCount;
         }
         // d is now our true denominator
+        if (getRuleSet() != nullptr && parsePosition.getIndex() != 0 && d != ldenominator) {
+            // Formatting pads the numerator with zeros until it has as many digits as
+            // the denominator has zeros, so this rule couldn't have produced this text.
+            // Without this check, a rule for a long fraction that spells out its digits
+            // one at a time would also match a single digit, so "five" by itself would
+            // be parsed as 0.5 instead of 5.
+            parsePosition.setIndex(0);
+            result.setLong(0);
+            return false;
+        }
         result.setDouble(static_cast<double>(n) / static_cast<double>(d));
     }
 

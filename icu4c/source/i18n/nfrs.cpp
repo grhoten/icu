@@ -47,6 +47,12 @@ enum {
 
 U_NAMESPACE_BEGIN
 
+uint32_t
+NFRuleSet::getFractionRuleMask()
+{
+    return (1 << IMPROPER_FRACTION_RULE_INDEX) | (1 << PROPER_FRACTION_RULE_INDEX);
+}
+
 #if 0
 // euclid's algorithm works with doubles
 // note, doubles only get us up to one quadrillion or so, which
@@ -206,6 +212,7 @@ NFRuleSet::parseRules(UnicodeString& description, UErrorCode& status)
 
     // ensure we are starting with an empty rule list
     rules.deleteAll();
+    fLeftRecursiveRules[0] = fLeftRecursiveRules[1] = nullptr;
 
     // dlf - the original code kept a separate description array for no reason,
     // so I got rid of it.  The loop was too complex so I simplified it.
@@ -263,6 +270,20 @@ NFRuleSet::parseRules(UnicodeString& description, UErrorCode& status)
         }
         if (!fIsFractionRuleSet) {
             ++defaultBaseValue;
+        }
+    }
+
+    // The last rule formats every value at or above its base value, and when it can
+    // roll back, so does the rule before it.  A << substitution in those rules can
+    // therefore be given a quotient that needs those same rules to be formatted.
+    int32_t numRules = rules.size();
+    int32_t numLeftRecursive = 0;
+    for (int32_t i = numRules - 1; i >= 0 && i >= numRules - 2; i--) {
+        if (i == numRules - 2 && !rules[numRules - 1]->canRollBack()) {
+            break;
+        }
+        if (rules[i]->markUnboundedRange(this)) {
+            fLeftRecursiveRules[numLeftRecursive++] = rules[i];
         }
     }
 }
@@ -619,7 +640,12 @@ NFRuleSet::findFractionRuleSetRule(double number) const
         // base value divided bythe LCD.  Here we check to see if
         // that's an integer, and if not, how close it is to being
         // an integer.
-        tempDifference = numerator * rules[i]->getBaseValue() % leastCommonMultiple;
+        // The base value divides the LCD, so numerator * baseValue % LCD
+        // equals baseValue * (numerator % (LCD / baseValue)), which can't
+        // overflow the way the product of numerator and baseValue can.
+        int64_t ruleBaseValue = rules[i]->getBaseValue();
+        tempDifference = ruleBaseValue == 0 ? 0
+            : ruleBaseValue * (numerator % (leastCommonMultiple / ruleBaseValue));
 
 
         // normalize the result of the above calculation: we want
@@ -768,17 +794,58 @@ NFRuleSet::parse(const UnicodeString& text, ParsePosition& pos, double upperBoun
             fprintf(stderr, "ub: %g, i64: %s (%s)\n", upperBound, ubstr, ubstrhex);
         }
 #endif
-        for (int32_t i = rules.size(); --i >= 0 && highWaterMark.getIndex() < text.length();) {
+        // Find the longest match of the regular rules separately from the longest match
+        // of the rules above, so that it can be extended below before the two are compared.
+        ParsePosition normalHighWaterMark;
+        Formattable normalResult;
+        for (int32_t i = rules.size();
+             --i >= 0 && highWaterMark.getIndex() < text.length() && normalHighWaterMark.getIndex() < text.length();)
+        {
             if ((!fIsFractionRuleSet) && (rules[i]->getBaseValue() >= ub)) {
                 continue;
             }
             Formattable tempResult;
             UBool success = rules[i]->doParse(text, workingPos, fIsFractionRuleSet, upperBound, nonNumericalExecutedRuleMask, recursionCount + 1, tempResult);
-            if (success && workingPos.getIndex() > highWaterMark.getIndex()) {
-                result = tempResult;
-                highWaterMark = workingPos;
+            if (success && workingPos.getIndex() > normalHighWaterMark.getIndex()) {
+                normalResult = tempResult;
+                normalHighWaterMark = workingPos;
             }
             workingPos = pos;
+        }
+
+        // If this rule set has left recursive rules (see NFRule::markUnboundedRange()),
+        // the text matched so far may only be the quotient of a larger value, with the
+        // rest of one of those rules following it.  Keep extending the match for as long
+        // as that's possible, just as formatting keeps recursing through those rules.
+        while (normalHighWaterMark.getIndex() > 0 && !fIsFractionRuleSet
+               && normalHighWaterMark.getIndex() < text.length())
+        {
+            UErrorCode status = U_ZERO_ERROR;
+            double quotient = normalResult.getDouble(status);
+            int32_t bestEnd = normalHighWaterMark.getIndex();
+            double bestValue = 0;
+            for (const NFRule* rule : fLeftRecursiveRules) {
+                double value;
+                int32_t end;
+                if (rule != nullptr && rule->getBaseValue() < ub
+                    && rule->parseTail(text, normalHighWaterMark.getIndex(), quotient, upperBound,
+                                       nonNumericalExecutedRuleMask, recursionCount + 1, value, end)
+                    && end > bestEnd)
+                {
+                    bestEnd = end;
+                    bestValue = value;
+                }
+            }
+            if (bestEnd == normalHighWaterMark.getIndex()) {
+                break;
+            }
+            normalHighWaterMark.setIndex(bestEnd);
+            normalResult.setDouble(bestValue);
+        }
+
+        if (normalHighWaterMark.getIndex() > highWaterMark.getIndex()) {
+            highWaterMark = normalHighWaterMark;
+            result = normalResult;
         }
     }
 #ifdef RBNF_DEBUG

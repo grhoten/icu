@@ -82,6 +82,19 @@ public:
 
     UBool shouldRollBack(int64_t number) const;
 
+    UBool canRollBack() const;
+
+    UBool markUnboundedRange(const NFRuleSet* owner);
+
+    UBool parseTail(const UnicodeString& text,
+                    int32_t start,
+                    double quotient,
+                    double upperBound,
+                    uint32_t nonNumericalExecutedRuleMask,
+                    int32_t recursionCount,
+                    double& value,
+                    int32_t& end) const;
+
     void _appendRuleText(UnicodeString& result) const;
 
     int32_t findTextLenient(const UnicodeString& str, const UnicodeString& key, 

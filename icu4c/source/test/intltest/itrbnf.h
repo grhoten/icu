@@ -173,10 +173,14 @@ public:
     void TestDividedByZero();
     void TestTurkishSpellout();
     void TestNumeratorSubstitutionOverflow();
+    void TestPositionalBase20RoundTrip23653();
+    void TestPositionalChineseRoundTrip23653();
+    void TestPositionalFractionDigitsRoundTrip23653();
 
 protected:
     virtual void doTest(RuleBasedNumberFormat* formatter, const char* const testData[][2], UBool testParsing);
     virtual void doLenientParseTest(RuleBasedNumberFormat* formatter, const char* testData[][2]);
+    UBool checkRoundTrip(const RuleBasedNumberFormat& formatter, const char* name, const Formattable& number);
 
 /* U_HAVE_RBNF */
 #else

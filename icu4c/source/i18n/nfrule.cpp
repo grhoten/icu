@@ -922,6 +922,102 @@ NFRule::shouldRollBack(int64_t number) const
     return false;
 }
 
+/**
+* Returns true if shouldRollBack() can return true for some number.
+*/
+UBool
+NFRule::canRollBack() const
+{
+    if (radix != 0 && hasModulusSubstitution()) {
+        int64_t re = util64_pow(radix, exponent);
+        return re != 0 && (baseValue % re) != 0;
+    }
+    return false;
+}
+
+/**
+* Called by the owning rule set on the rule(s) that format every value at or above
+* their base value.  A multiplier substitution in such a rule that uses the owning
+* rule set receives quotients that can themselves need this rule to be formatted, so
+* parsing has to allow for that recursion.
+*
+* When something is always matched before the multiplier substitution (a prefix, or
+* the other substitution), the recursion consumes text before it recurses, so the
+* substitution's upper bound is simply lifted.  When the multiplier substitution is at
+* the very beginning of the rule, the recursion would be left recursion; the owning
+* rule set handles that by extending matches with parseTail() instead.
+* @return true if this rule is left recursive and should be extended with parseTail()
+*/
+UBool
+NFRule::markUnboundedRange(const NFRuleSet* owner)
+{
+    UBool leftRecursive = false;
+    if (sub1 != nullptr && sub1->isMultiplierSubstitution() && sub1->usesRuleSet(owner)) {
+        if (sub1->getPos() == 0) {
+            leftRecursive = true;
+        } else {
+            sub1->setUnboundedQuotient();
+        }
+    }
+    if (sub2 != nullptr && sub2->isMultiplierSubstitution() && sub2->usesRuleSet(owner)) {
+        sub2->setUnboundedQuotient();
+    }
+    return leftRecursive;
+}
+
+/**
+* For a left recursive rule (see markUnboundedRange()), the text before position
+* "start" has already been parsed as "quotient".  If that text was produced by this
+* rule's multiplier substitution, the rest of this rule follows it.  Try to match the
+* rest of the rule (the text after the multiplier substitution, the other substitution,
+* and any text after it) starting at "start".
+* @return true on a match, in which case "value" is the composed value and "end" is
+* the position in "text" just past the match
+*/
+UBool
+NFRule::parseTail(const UnicodeString& text,
+                  int32_t start,
+                  double quotient,
+                  double upperBound,
+                  uint32_t nonNumericalExecutedRuleMask,
+                  int32_t recursionCount,
+                  double& value,
+                  int32_t& end) const
+{
+    UErrorCode status = U_ZERO_ERROR;
+    int32_t sub2Pos = sub2 != nullptr ? sub2->getPos() : ruleText.length();
+    UnicodeString between(ruleText, sub1->getPos(), sub2Pos - sub1->getPos());
+    UnicodeString workText(text, start);
+    int32_t matched = 0;
+
+    // match the text between the substitutions at the beginning of the remaining text
+    if (!between.isEmpty()) {
+        matched = prefixLength(workText, between, status);
+        if (U_FAILURE(status) || matched == 0) {
+            return false;
+        }
+        workText.remove(0, matched);
+    }
+
+    double partialResult = sub1->composeRuleValue(quotient, static_cast<double>(baseValue));
+    if (sub2 != nullptr) {
+        ParsePosition pp;
+        UnicodeString after(ruleText, sub2Pos);
+        partialResult = matchToDelimiter(workText, 0, partialResult, after, pp, sub2,
+                                         nonNumericalExecutedRuleMask, recursionCount, upperBound);
+        if (pp.getIndex() == 0) {
+            return false;
+        }
+        matched += pp.getIndex();
+    }
+    if (matched == 0) {
+        return false;
+    }
+    value = partialResult;
+    end = start + matched;
+    return true;
+}
+
 //-----------------------------------------------------------------------
 // parsing
 //-----------------------------------------------------------------------

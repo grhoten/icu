@@ -90,6 +90,9 @@ void IntlTestRBNF::runIndexedTest(int32_t index, UBool exec, const char* &name, 
         TESTCASE(40, TestTurkishSpellout);
         TESTCASE(41, TestNumeratorSubstitutionOverflow);
         TESTCASE(42, TestInfinityRuleLiteralText);
+        TESTCASE(43, TestPositionalBase20RoundTrip23653);
+        TESTCASE(44, TestPositionalChineseRoundTrip23653);
+        TESTCASE(45, TestPositionalFractionDigitsRoundTrip23653);
 #else
         TESTCASE(0, TestRBNFDisabled);
 #endif
@@ -2936,6 +2939,275 @@ IntlTestRBNF::TestNumeratorSubstitutionOverflow() {
     if (U_SUCCESS(status)) {
         Formattable result;
         rbfmt.parse(rulesStr, result, status);
+    }
+}
+
+/**
+ * Formats the number, parses the result, and checks that parsing consumed all of
+ * the text and produced the same number.
+ * @return true if the number round trips
+ */
+UBool
+IntlTestRBNF::checkRoundTrip(const RuleBasedNumberFormat& formatter, const char* name, const Formattable& number) {
+    UErrorCode status = U_ZERO_ERROR;
+    UnicodeString formatted;
+    FieldPosition fieldPosition;
+    formatter.format(number, formatted, fieldPosition, status);
+    double expected = number.getDouble(status);
+
+    Formattable parsed;
+    ParsePosition parsePosition(0);
+    formatter.parse(formatted, parsed, parsePosition);
+    double actual = parsed.getDouble(status);
+
+    if (U_FAILURE(status) || parsePosition.getIndex() != formatted.length() || actual != expected) {
+        char expectedStr[32];
+        char actualStr[32];
+        snprintf(expectedStr, sizeof(expectedStr), "%.17g", expected);
+        snprintf(actualStr, sizeof(actualStr), "%.17g", actual);
+        errln(UnicodeString(name) + u": " + expectedStr + u" formatted as \"" + formatted
+              + u"\" parsed as " + actualStr + u" using " + parsePosition.getIndex()
+              + u" of " + formatted.length() + u" characters, status " + u_errorName(status));
+        return false;
+    }
+    return true;
+}
+
+void IntlTestRBNF::TestPositionalBase20RoundTrip23653() {
+    // ICU-23653: When the last rule of a rule set uses that same rule set for its
+    // quotient, the quotient of a large value is formatted by that last rule too.
+    // That writes a number positionally, just like English or Maya numerals. Parsing
+    // has to recurse the same way. This pseudo Maya notation uses one Latin letter
+    // for each base 20 digit, and writes the digits most significant first ("<<>>")
+    // or least significant first (">><<").
+    static const struct {
+        const char* name;
+        const char16_t* lastRule;
+        const char16_t* expected[4];
+    } testCases[] = {
+        { "base 20, most significant digit first", u"20/20: <<>>;",
+          { u"az", u"azz", u"gnfhg", u"\u2212azz" } },
+        { "base 20, least significant digit first", u"20/20: >><<;",
+          { u"za", u"zza", u"ghfng", u"\u2212zza" } },
+    };
+    static const int64_t spotChecks[] = { 20, 400, 1234567, -400 };
+
+    for (const auto& testCase : testCases) {
+        UnicodeString rules(
+            u"%base20:"
+            u"-x: \u2212>>;"
+            u"x.x: =#,##0.00=;"
+            u"NaN: x;" // Don't confuse nan with this value.
+            u"0: z; 1: a; 2: b; 3: c; 4: d; 5: e; 6: f; 7: g; 8: h; 9: i;"
+            u"10: j; 11: k; 12: l; 13: m; 14: n; 15: o; 16: p; 17: q; 18: r; 19: s;");
+        rules.append(testCase.lastRule);
+        UErrorCode status = U_ZERO_ERROR;
+        UParseError parseError;
+        RuleBasedNumberFormat formatter(rules, Locale::getRoot(), parseError, status);
+        // Don't confuse the value "nan" with Not A Number.
+        DecimalFormatSymbols symbols(Locale::getRoot(), status);
+        symbols.setSymbol(DecimalFormatSymbols::kNaNSymbol, u"x");
+        formatter.setDecimalFormatSymbols(symbols);
+        if (!assertSuccess(testCase.name, status)) {
+            continue;
+        }
+
+        for (int32_t i = 0; i < UPRV_LENGTHOF(spotChecks); i++) {
+            UnicodeString result;
+            formatter.format(spotChecks[i], result, status);
+            assertEquals(UnicodeString(testCase.name) + u": format " + spotChecks[i],
+                         testCase.expected[i], result);
+        }
+        UnicodeString nanResult;
+        formatter.format(uprv_getNaN(), nanResult, status);
+        assertEquals(UnicodeString(testCase.name) + u": format NaN", u"x", nanResult);
+        Formattable nanParsed;
+        formatter.parse(u"x", nanParsed, status);
+        assertTrue(UnicodeString(testCase.name) + u": parse x", U_SUCCESS(status) && uprv_isNaN(nanParsed.getDouble()));
+
+        // every value with up to 3 digits, and the first ones with 4
+        for (int64_t number = -20; number <= 8420; number++) {
+            if (!checkRoundTrip(formatter, testCase.name, Formattable(number))) {
+                break;
+            }
+        }
+        // values around each power of 20 that a double can represent exactly
+        int64_t power = 20;
+        for (int32_t exponent = 1; exponent <= 12; exponent++, power *= 20) {
+            for (int64_t number : { power - 1, power, power + 1, -power }) {
+                checkRoundTrip(formatter, testCase.name, Formattable(number));
+            }
+        }
+        checkRoundTrip(formatter, testCase.name, Formattable(static_cast<int64_t>(9007199254740991LL)));
+    }
+}
+
+void IntlTestRBNF::TestPositionalChineseRoundTrip23653() {
+    UnicodeString rules(
+        u"%spellout-numbering-year:"
+        u"x.x: =0.0=;"
+        u"0: =%%spellout-numbering-year-digits=;"
+        u"%%spellout-numbering-year-digits:"
+        u"0: \u3007; 1: \u4E00; 2: \u4E8C; 3: \u4E09; 4: \u56DB;"
+        u"5: \u4E94; 6: \u516D; 7: \u4E03; 8: \u516B; 9: \u4E5D;"
+        u"10: <<>>;"); // ICU-23653: This last rule is what is being tested.
+    UErrorCode status = U_ZERO_ERROR;
+    UParseError parseError;
+    RuleBasedNumberFormat formatter(rules, Locale::getChinese(), parseError, status);
+    if (!assertSuccess("zh positional year digits", status)) {
+        return;
+    }
+
+    static const struct {
+        int64_t number;
+        const char16_t* expected;
+    } spotChecks[] = {
+        { 0, u"\u3007" },
+        { 1999, u"\u4E00\u4E5D\u4E5D\u4E5D" },
+        { 2004, u"\u4E8C\u3007\u3007\u56DB" },
+        { 10000, u"\u4E00\u3007\u3007\u3007\u3007" },
+        { 20260, u"\u4E8C\u3007\u4E8C\u516D\u3007" },
+    };
+    for (const auto& spotCheck : spotChecks) {
+        UnicodeString result;
+        formatter.format(spotCheck.number, result, status);
+        assertEquals(UnicodeString(u"zh positional year digits: format ") + spotCheck.number,
+                     spotCheck.expected, result);
+    }
+
+    // every value with up to 4 digits, and the first ones with 5
+    for (int64_t number = 0; number <= 12000; number++) {
+        if (!checkRoundTrip(formatter, "zh positional year digits", Formattable(number))) {
+            break;
+        }
+    }
+    // values around each power of 10 that a double can represent exactly
+    int64_t power = 10;
+    for (int32_t exponent = 1; exponent <= 15; exponent++, power *= 10) {
+        for (int64_t number : { power - 1, power, power + 1 }) {
+            checkRoundTrip(formatter, "zh positional year digits", Formattable(number));
+        }
+    }
+    checkRoundTrip(formatter, "zh positional year digits", Formattable(static_cast<int64_t>(9007199254740991LL)));
+}
+
+void IntlTestRBNF::TestPositionalFractionDigitsRoundTrip23653() {
+    // ICU-23653: Languages like ru and pl spell out a fraction with a few digits as a
+    // number, but a fraction with more digits than they have words for is read one
+    // digit at a time.  A positional rule set does that, but its digits couldn't be
+    // parsed, so the ru and pl data end their fraction rules with rules like
+    //     1000000000000: <0<;
+    // which write ASCII digits instead.  These rule sets spell out the digits of long
+    // fractions with a positional rule set.  The first follows the ru data, which
+    // names the denominator ("five hundredths") and leaves out a zero integral part.
+    // The second follows the pl data, which reads the fraction like a number after
+    // the integral part ("zero point zero five").
+    static const char16_t* const cardinalRules =
+        u"0: zero; 1: one; 2: two; 3: three; 4: four; 5: five; 6: six; 7: seven; 8: eight; 9: nine;"
+        u"10: ten; 11: eleven; 12: twelve; 13: thirteen; 14: fourteen; 15: fifteen;"
+        u"16: sixteen; 17: seventeen; 18: eighteen; 19: nineteen;"
+        u"20: twenty[->>]; 30: thirty[->>]; 40: forty[->>]; 50: fifty[->>];"
+        u"60: sixty[->>]; 70: seventy[->>]; 80: eighty[->>]; 90: ninety[->>];"
+        u"100: << hundred[ >>];"
+        u"1000: << thousand[ >>];"
+        u"1000000: =#,##0=;";
+    static const char16_t* const longFractionRules =
+        u"10000: <%%digits<<;"
+        u"100000: <%%digits<<;"
+        u"1000000: <%%digits<<;"
+        u"10000000: <%%digits<<;"
+        u"100000000: <%%digits<<;"
+        u"1000000000: <%%digits<<;"
+        u"10000000000: <%%digits<<;"
+        u"100000000000: <%%digits<<;"
+        u"1000000000000: <%%digits<<;"
+        u"%%digits:"
+        u"0: zero; 1: one; 2: two; 3: three; 4: four; 5: five; 6: six; 7: seven; 8: eight; 9: nine;"
+        u"10: << >>;";
+    static const struct {
+        const char* name;
+        const char16_t* fractionRule;
+        const char16_t* shortFractionRules;
+        const char16_t* expected[5];
+    } testCases[] = {
+        { "ru style fraction digits",
+          u"x.x: [<< and ]>%%fraction>;",
+          u"10: <%spellout< $(cardinal,one{tenth}other{tenths})$;"
+          u"100: <%spellout< $(cardinal,one{hundredth}other{hundredths})$;"
+          u"1000: <%spellout< $(cardinal,one{thousandth}other{thousandths})$;",
+          { u"twenty-five hundredths",
+            u"two and five tenths",
+            u"zero zero zero one",
+            u"one two three four five six seven eight nine zero one two",
+            u"two and zero zero zero zero zero zero zero zero zero zero zero one" } },
+        { "pl style fraction digits",
+          u"x.x: << point >%%fraction>;",
+          u"10: <%spellout<<;"
+          u"100: <%spellout<<;"
+          u"1000: <%spellout<<;",
+          { u"zero point twenty-five",
+            u"two point five",
+            u"zero point zero zero zero one",
+            u"zero point one two three four five six seven eight nine zero one two",
+            u"two point zero zero zero zero zero zero zero zero zero zero zero one" } },
+    };
+    static const double spotChecks[] = { 0.25, 2.5, 0.0001, 0.123456789012, 2.000000000001 };
+    static const double fractions[] = {
+        0.1, 0.5, 0.05, 0.999, 1.5, 21.25, 0.12345, 0.100000000001, 0.000000000001,
+        3.000000000025, 12.345678901234, -0.123456789012, -3.000000000025,
+    };
+    // numerators with 1 to 12 digits, so with 11 to 0 leading zeros, including ones
+    // with trailing zeros that are spelled out with a shorter denominator
+    static const int64_t numerators[] = {
+        1, 7, 42, 987, 1234, 50005, 678901, 2000002, 12345678, 100000001,
+        3141592653LL, 27182818284LL, 123456789012LL, 999999999999LL,
+        250000000000LL, 123400000000LL, 123456789010LL,
+    };
+
+    for (const auto& testCase : testCases) {
+        UnicodeString rules(u"%spellout:-x: minus >>;");
+        rules.append(testCase.fractionRule)
+             .append(cardinalRules)
+             .append(u"%%fraction:")
+             .append(testCase.shortFractionRules)
+             .append(longFractionRules);
+        UErrorCode status = U_ZERO_ERROR;
+        UParseError parseError;
+        RuleBasedNumberFormat formatter(rules, Locale::getEnglish(), parseError, status);
+        if (!assertSuccess(testCase.name, status)) {
+            continue;
+        }
+
+        for (int32_t i = 0; i < UPRV_LENGTHOF(spotChecks); i++) {
+            UnicodeString result;
+            formatter.format(spotChecks[i], result, status);
+            char message[96];
+            snprintf(message, sizeof(message), "%s: format %.17g", testCase.name, spotChecks[i]);
+            assertEquals(message, testCase.expected[i], result);
+        }
+
+        // Integers have to round trip too, even though the digits of a fraction, like
+        // the ones in "five" for 0.5, can also spell an integer.
+        for (int64_t number = -100; number <= 1100; number++) {
+            if (!checkRoundTrip(formatter, testCase.name, Formattable(number))) {
+                break;
+            }
+        }
+        int64_t power = 10;
+        for (int32_t exponent = 1; exponent <= 7; exponent++, power *= 10) {
+            for (int64_t number : { power - 1, power + 1, -(power + 1) }) {
+                checkRoundTrip(formatter, testCase.name, Formattable(number));
+            }
+        }
+        for (double number : fractions) {
+            checkRoundTrip(formatter, testCase.name, Formattable(number));
+        }
+        for (int64_t numerator : numerators) {
+            double fraction = static_cast<double>(numerator) / 1000000000000.0;
+            for (double integer : { 0.0, 1.0, 2.0, 21.0 }) {
+                checkRoundTrip(formatter, testCase.name, Formattable(integer + fraction));
+            }
+        }
     }
 }
 
